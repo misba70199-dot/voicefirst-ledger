@@ -83,10 +83,10 @@ class VoiceTranscriptionService:
                 temp_path = temp_file.name
             result = self.client.audio.transcriptions.create(
                 model=self.model,
-                file=temp_path,
+                file=Path(temp_path),
                 response_format="text",
             )
-            transcription = result.text
+            transcription = result.text if hasattr(result, "text") else str(result)
         except Exception as exc:
             raise TranscriptionProviderError("Speech transcription provider request failed") from exc
         finally:
