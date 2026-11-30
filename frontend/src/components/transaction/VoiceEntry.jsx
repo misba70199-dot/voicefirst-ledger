@@ -107,15 +107,17 @@ export default function VoiceEntry({ onDone }) {
     try {
       const result = await transcribeAudio(blob);
       setTranscript(result.transcript);
-      if (result.parsed) {
-        setParsed(result.parsed);
-        setVoiceState(VOICE_STATES.PARSED);
-      } else {
-        // Need additional parse step
-        const parseResult = await parseTranscript(result.transcript);
-        setParsed(parseResult);
-        setVoiceState(VOICE_STATES.PARSED);
-      }
+      const parseResult = await parseTranscript(result.transcript);
+      // Auto-match customer by name if present in local list
+      const matched = customers.find((c) =>
+        c.name.toLowerCase().includes((parseResult.customerName || '').toLowerCase())
+      );
+      setParsed({
+        ...parseResult,
+        customerId: matched?.id || '',
+        customerName: matched?.name || parseResult.customerName || '',
+      });
+      setVoiceState(VOICE_STATES.PARSED);
     } catch (err) {
       if (err instanceof VoiceUnavailableError) {
         setVoiceState(VOICE_STATES.UNAVAILABLE);
@@ -135,14 +137,20 @@ export default function VoiceEntry({ onDone }) {
     if (!parsed) return;
     setLoading(true);
     try {
-      // Find customer by name (fuzzy)
-      const customer = customers.find((c) =>
-        c.name.toLowerCase().includes((parsed.customerName || '').toLowerCase())
-      );
+      const customer =
+        customers.find((c) => c.id === parsed.customerId) ||
+        customers.find((c) =>
+          c.name.toLowerCase().includes((parsed.customerName || '').toLowerCase())
+        );
+      if (!customer) {
+        setErrorMsg('Please select an existing customer before saving.');
+        setVoiceState(VOICE_STATES.PARSED);
+        return;
+      }
       await addTransaction({
-        id: generateId('tx'),
-        customerId: customer?.id || 'unknown',
-        customerName: parsed.customerName || 'Unknown',
+        id: generateId(),
+        customerId: customer.id,
+        customerName: customer.name,
         type: parsed.type || 'credit',
         amount: parsed.amount || 0,
         description: parsed.description || transcript,
@@ -283,13 +291,31 @@ export default function VoiceEntry({ onDone }) {
             </p>
             <div>
               <label className="block text-xs mb-1" style={{ color: '#64716A' }}>Customer</label>
-              <input
-                type="text"
-                value={parsed.customerName || ''}
-                onChange={(e) => setParsed((p) => ({ ...p, customerName: e.target.value }))}
-                className="w-full px-3 py-1.5 rounded-lg border text-sm"
+              <select
+                value={parsed.customerId || ''}
+                onChange={(e) => {
+                  const chosen = customers.find((c) => c.id === e.target.value);
+                  setParsed((p) => ({
+                    ...p,
+                    customerId: chosen?.id || '',
+                    customerName: chosen?.name || p.customerName,
+                  }));
+                }}
+                className="w-full px-3 py-1.5 rounded-lg border text-sm bg-white"
                 style={{ borderColor: '#E7E9E5', color: '#29332F' }}
-              />
+              >
+                <option value="">Select customer…</option>
+                {customers.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              {!parsed.customerId && parsed.customerName && (
+                <p className="text-[11px] mt-1" style={{ color: '#D97706' }}>
+                  Heard &ldquo;{parsed.customerName}&rdquo; — please match to a customer.
+                </p>
+              )}
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
@@ -334,7 +360,7 @@ export default function VoiceEntry({ onDone }) {
             </SecondaryButton>
             <PrimaryButton
               onClick={handleUseParsed}
-              disabled={!parsed.amount || parsed.amount <= 0}
+              disabled={!parsed.amount || parsed.amount <= 0 || !parsed.customerId}
               className="flex-1"
             >
               <CheckCircle size={16} />

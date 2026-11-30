@@ -4,7 +4,7 @@
  */
 
 const DB_NAME = 'voicefirst-ledger';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const STORES = {
   TRANSACTIONS: 'transactions',
@@ -22,6 +22,7 @@ function openDB() {
 
     request.onupgradeneeded = (event) => {
       const db = event.target.result;
+      const upgradeTx = event.target.transaction;
 
       // Transactions store
       if (!db.objectStoreNames.contains(STORES.TRANSACTIONS)) {
@@ -29,6 +30,12 @@ function openDB() {
         txStore.createIndex('customerId', 'customerId', { unique: false });
         txStore.createIndex('date', 'date', { unique: false });
         txStore.createIndex('synced', 'synced', { unique: false });
+        txStore.createIndex('client_transaction_id', 'client_transaction_id', { unique: false });
+      } else if (event.oldVersion < 2) {
+        const txStore = upgradeTx.objectStore(STORES.TRANSACTIONS);
+        if (!txStore.indexNames.contains('client_transaction_id')) {
+          txStore.createIndex('client_transaction_id', 'client_transaction_id', { unique: false });
+        }
       }
 
       // Customers store
@@ -36,9 +43,15 @@ function openDB() {
         db.createObjectStore(STORES.CUSTOMERS, { keyPath: 'id' });
       }
 
-      // Sync queue for pending uploads
+      // Sync queue for pending uploads (supports both 'transaction' and 'customer')
       if (!db.objectStoreNames.contains(STORES.SYNC_QUEUE)) {
-        db.createObjectStore(STORES.SYNC_QUEUE, { keyPath: 'id' });
+        const syncStore = db.createObjectStore(STORES.SYNC_QUEUE, { keyPath: 'id' });
+        syncStore.createIndex('type', 'type', { unique: false });
+      } else if (event.oldVersion < 2) {
+        const syncStore = upgradeTx.objectStore(STORES.SYNC_QUEUE);
+        if (!syncStore.indexNames.contains('type')) {
+          syncStore.createIndex('type', 'type', { unique: false });
+        }
       }
     };
 
@@ -113,10 +126,12 @@ function idbDelete(storeName, key) {
 
 // --- Transactions ---
 export async function saveTransaction(transaction) {
-  const item = { ...transaction, savedAt: new Date().toISOString() };
+  const item = { ...transaction, savedAt: transaction.savedAt || new Date().toISOString() };
   await idbPut(STORES.TRANSACTIONS, item);
   if (!item.synced) {
     await idbPut(STORES.SYNC_QUEUE, { id: item.id, type: 'transaction', createdAt: item.savedAt });
+  } else {
+    await idbDelete(STORES.SYNC_QUEUE, item.id);
   }
   return item;
 }
@@ -129,18 +144,19 @@ export async function getTransaction(id) {
   return idbGet(STORES.TRANSACTIONS, id);
 }
 
-export async function markTransactionSynced(id) {
+export async function markTransactionSynced(id, serverTransactionId = null) {
   const tx = await idbGet(STORES.TRANSACTIONS, id);
   if (tx) {
     await idbPut(STORES.TRANSACTIONS, {
       ...tx,
+      serverId: serverTransactionId || tx.serverId || tx.id,
       synced: true,
       syncStatus: 'synced',
       syncError: null,
       syncedAt: new Date().toISOString(),
     });
-    await idbDelete(STORES.SYNC_QUEUE, id);
   }
+  await idbDelete(STORES.SYNC_QUEUE, id);
 }
 
 export async function markTransactionSyncFailed(id, errorMessage = 'Sync failed') {
@@ -157,12 +173,22 @@ export async function markTransactionSyncFailed(id, errorMessage = 'Sync failed'
 }
 
 export async function getPendingSyncItems() {
-  return idbGetAll(STORES.SYNC_QUEUE);
+  const items = await idbGetAll(STORES.SYNC_QUEUE);
+  return items.filter((item) => item.type !== 'customer');
 }
 
 // --- Customers ---
-export async function saveCustomer(customer) {
+export async function saveCustomer(customer, { queueSync = false } = {}) {
   await idbPut(STORES.CUSTOMERS, customer);
+  if (queueSync || customer.synced === false) {
+    await idbPut(STORES.SYNC_QUEUE, {
+      id: customer.id,
+      type: 'customer',
+      createdAt: customer.createdAt || new Date().toISOString(),
+    });
+  } else {
+    await idbDelete(STORES.SYNC_QUEUE, customer.id);
+  }
   return customer;
 }
 
@@ -174,17 +200,45 @@ export async function getCustomer(id) {
   return idbGet(STORES.CUSTOMERS, id);
 }
 
+export async function getPendingCustomerSyncItems() {
+  const items = await idbGetAll(STORES.SYNC_QUEUE);
+  return items.filter((item) => item.type === 'customer');
+}
+
+/**
+ * Reconcile an offline-created customer with the backend-generated UUID.
+ * Remaps all local transactions referencing oldId -> serverCustomer.id
+ * without losing any user data.
+ */
+export async function reconcileSyncedCustomer(oldId, serverCustomer) {
+  if (oldId !== serverCustomer.id) {
+    await idbDelete(STORES.CUSTOMERS, oldId);
+  }
+  await idbPut(STORES.CUSTOMERS, { ...serverCustomer, synced: true });
+  await idbDelete(STORES.SYNC_QUEUE, oldId);
+
+  if (oldId !== serverCustomer.id) {
+    const allTxs = await idbGetAll(STORES.TRANSACTIONS);
+    for (const tx of allTxs) {
+      if (tx.customerId === oldId) {
+        await idbPut(STORES.TRANSACTIONS, {
+          ...tx,
+          customerId: serverCustomer.id,
+          customerName: serverCustomer.name || tx.customerName,
+        });
+      }
+    }
+  }
+}
+
 // --- Seed mock data into IDB on first run ---
-// SEED_VERSION must be bumped whenever the mock dataset changes so that
-// returning users get fresh data without having to clear IndexedDB manually.
 const SEED_VERSION = '2026-v1';
 const SEED_VERSION_KEY = 'vfl_seed_version';
 
 export async function seedMockDataIfNeeded(mockCustomers, mockTransactions) {
   const storedVersion = localStorage.getItem(SEED_VERSION_KEY);
-  if (storedVersion === SEED_VERSION) return; // already seeded with current dataset
+  if (storedVersion === SEED_VERSION) return;
 
-  // Clear existing mock data before re-seeding (only mock IDs: 'c1'–'c6', 't1'–'t10')
   const existingCustomers = await idbGetAll(STORES.CUSTOMERS);
   const existingTransactions = await idbGetAll(STORES.TRANSACTIONS);
 
@@ -198,7 +252,6 @@ export async function seedMockDataIfNeeded(mockCustomers, mockTransactions) {
     }
   }
 
-  // Insert fresh mock data
   for (const c of mockCustomers) {
     await idbPut(STORES.CUSTOMERS, c);
   }
